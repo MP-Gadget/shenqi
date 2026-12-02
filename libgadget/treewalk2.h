@@ -598,7 +598,7 @@ protected:
     /* Inverse of the export transpose, set by ev_transpose_exports and used and freed by ev_reduce_export_result:
      * export_bufpos_host[k] is the position of export k (in ExportTable order) in the send buffer,
      * and so of its result in the buffer of returned results.
-     * The GPU treewalk has its own device copy, export_bufpos.*/
+     * The GPU treewalk computes it on the device and copies it here.*/
     std::vector<int> export_bufpos_host;
 
     /* Fill exportlist->Export_count and transpose the export query list from being ordered by particle
