@@ -304,15 +304,14 @@ public:
         tend = second();
         timecomp3 += timediff(tstart, tend);
 
-        const int BunchSize = compute_bunchsize();
         int64_t nmin, nmax, total;
         int NTask;
         MPI_Comm_size(comm, &NTask);
         MPI_Reduce(&WorkSetSize, &nmin, 1, MPI_INT64, MPI_MIN, 0, comm);
         MPI_Reduce(&WorkSetSize, &nmax, 1, MPI_INT64, MPI_MAX, 0, comm);
         MPI_Reduce(&WorkSetSize, &total, 1, MPI_INT64, MPI_SUM, 0, comm);
-        message(0, "Treewalk %s: total part %ld max/MPI: %ld min/MPI: %ld balance: %g query %ld result %ld BunchSize %d.\n",
-            ev_label, total, nmax, nmin, (double)nmax/((total+0.001)/NTask), sizeof(QueryType), sizeof(ResultType), BunchSize);
+        message(0, "Treewalk %s: total part %ld max/MPI: %ld min/MPI: %ld balance: %g query %ld result %ld.\n",
+            ev_label, total, nmax, nmin, (double)nmax/((total+0.001)/NTask), sizeof(QueryType), sizeof(ResultType));
         /* Print some balance numbers*/
         report_memory_usage(ev_label);
 
