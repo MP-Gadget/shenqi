@@ -179,8 +179,50 @@ class TreeWalkGPU: public TreeWalk<DerivedType, QueryType, ResultType, LocalTree
     using Base::tree;
     using Base::priv;
     using Base::output;
-    using Base::compute_bunchsize;
     using Base::export_bufpos_host;
+
+    /* The number of exports that fit in memory. The export, import and result buffers are on the device
+     * (managed memory written by kernels, which migrates there),
+     * so they must fit in device memory as well as in the host memory used by the base class calculation.
+     * Free device memory is read from CUDA, which (unlike mymalloc) sees every allocation on the device,
+     * including those of other ranks sharing it.
+     * NResultsPending is the number of entries of the Results array whose pages are not yet on the device,
+     * but will be written there during this round by the primary treewalk (so in the first round only).
+     * The default of zero lets the CPU ev_toptree call this with no arguments.*/
+    size_t compute_bunchsize(const int64_t NResultsPending = 0)
+    {
+        const size_t hostbunch = Base::compute_bunchsize();
+        /* No synchronisation is needed for the prefetch of Queries to be counted as used:
+         * it was queued on the default stream before the count_toptree_exports kernel,
+         * and ev_count_exports ends with a thrust::device algorithm, which synchronises.*/
+        size_t freedev = 0, totaldev = 0;
+        cudaError_t status = cudaMemGetInfo(&freedev, &totaldev);
+        if(status != cudaSuccess) {
+            message(1, "Could not read free device memory (%s): sizing the export buffer from host memory\n", cudaGetErrorString(status));
+            cudaGetLastError();
+            return hostbunch;
+        }
+        const size_t q = sizeof(QueryType), r = sizeof(ResultType);
+        /* Per export, alive for the whole round: the export table (managed, written on the device),
+         * the export queries and the send buffer.*/
+        const size_t perexport_base = sizeof(data_index) + 2 * q;
+        /* Peak after the transpose: the import queries and results, with the same allowance for imbalance
+         * as the host calculation. The returned results (ExportResult) are not counted:
+         * they are received by MPI and summed on the host, so need not be on the device.*/
+        const size_t perexport_comm = ceil(Base::ImportBufferBoost * (q + r));
+        const size_t perexport = perexport_base + perexport_comm;
+        /* Leave slack for CUB scratch space and fragmentation.*/
+        const size_t reserve = std::max<size_t>(totaldev / 20, 512L * 1024 * 1024);
+        /* Results is not prefetched, so its pages are created on the device by the primary treewalk kernel
+         * after this is called, and are not yet counted in freedev.*/
+        const size_t results_pending = NResultsPending * r;
+        const size_t usable = freedev > reserve + results_pending ? (freedev - reserve - results_pending)  : 0;
+        const size_t devbunch = usable / perexport;
+        if(devbunch < 10)
+            endrun(1231246, "Not enough free device memory to export particles: free %lu of %lu bytes, reserve %lu, results %lu, %lu bytes per export\n",
+                   freedev, totaldev, reserve, results_pending, perexport);
+        return std::min(hostbunch, devbunch);
+    }
 
     /* Transpose the export queries, from the order of the export table (ordered by particle)
      * into export_queries, ordered by destination task and fill Export_count.
@@ -375,7 +417,8 @@ class TreeWalkGPU: public TreeWalk<DerivedType, QueryType, ResultType, LocalTree
         /* Here we check whether our export buffer will fill up.
          * If the export buffer filled up, find the first place where it did.
          * First element where the exportcount is larger than the bunch size */
-        int BunchSize = compute_bunchsize() + exportoffset;
+        /* The primary treewalk, which writes the Results array on the device, runs only in the first round.*/
+        int BunchSize = compute_bunchsize(WorkSetStart == 0 ? WorkSetSize : 0) + exportoffset;
         Greater_than_BunchSize gtrbunch{BunchSize};
 
         bool BufferFull = false;

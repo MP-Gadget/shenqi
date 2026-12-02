@@ -711,7 +711,7 @@ private:
         /* Note that the exportcount is built on the first iteration
          * and so the indices are off for the second one. */
         exportlist->Nexport = exportcounts[curSize-1] - exportoffset;
-        int BunchSize = compute_bunchsize() + exportoffset;
+        int BunchSize = static_cast<DerivedType *>(this)->compute_bunchsize() + exportoffset;
         Greater_than_BunchSize gtrbunch{BunchSize};
         auto iter = std::find_if(std::execution::par, exportcounts, exportcounts+curSize,gtrbunch);
         if(iter != exportcounts + curSize) {
