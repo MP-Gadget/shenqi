@@ -20,11 +20,29 @@
 #include "treewalk2.h"
 
 #include <cuda_runtime.h>           // For CUDA runtime API functions.
-#include <device_launch_parameters.h>  // To support device-related parameters.
 #include <thrust/copy.h>                        // thrust::copy_if
 #include <thrust/execution_policy.h>            // thrust::device
-#include <thrust/scan.h>            // thrust::exclusive_scan
+#include <thrust/scan.h>            // thrust::inclusive_scan
 #include <thrust/find.h>            // thrust::find_if
+
+/* Allocate bytes of plain device memory for name. If the device is full, fall back to managed memory,
+ * which the driver can page out to the host: slower, but the run continues. cudaFree frees either kind.*/
+inline void * _mydevicemalloc(const char * const name, const size_t bytes)
+{
+    void * ptr = NULL;
+    cudaError_t err = cudaMalloc(&ptr, bytes);
+    if(err == cudaErrorMemoryAllocation) {
+        /* Clear the error so later error checks do not report it.*/
+        cudaGetLastError();
+        message(1, "Device memory full when allocating %lu bytes for %s: using managed memory instead\n", bytes, name);
+        err = cudaMallocManaged(&ptr, bytes, cudaMemAttachGlobal);
+    }
+    if(err != cudaSuccess)
+        endrun(5, "Failed to allocate %lu bytes of device memory for %s: %s\n", bytes, name, cudaGetErrorString(err));
+    return ptr;
+}
+
+#define  mydevicemalloc(name, type, nele) (type*) _mydevicemalloc(name, sizeof(type) * (nele))
 
 /* Each thread counts the number of exports needed for each particle.
  * counts are stored in the exportcounts argument.
@@ -182,11 +200,8 @@ class TreeWalkGPU: public TreeWalk<DerivedType, QueryType, ResultType, LocalTree
 
     int * ev_count_exports(QueryType * queries, const int64_t WorkSetSize)
     {
-        int * exportcounts;
         /* Allocate at least 1 element so cudaFree is always valid. */
-        cudaError_t err = cudaMalloc(&exportcounts, sizeof(int) * std::max(WorkSetSize, (int64_t)1));
-        if(err != cudaSuccess)
-            endrun(5, "Failed to allocate device memory for export counts: %s\n", cudaGetErrorString(err));
+        int * exportcounts = mydevicemalloc("ExportCounts", int, std::max(WorkSetSize, (int64_t)1));
         if(WorkSetSize == 0)
             return exportcounts;
 
