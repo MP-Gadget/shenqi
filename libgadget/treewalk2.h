@@ -59,8 +59,7 @@ template<typename QueryType> struct ExportMemory2 {
     - Allocated in managed memory
     - Filled (and thus paged in) on the device, in ev_primary.
     - Exports are reduced into it on CPU, moving it to CPU.
-    - postprocess into P in managed memory, moving it to device again.
-    - Migrates back to CPU in do_hsml_loop.
+    - postprocesss into P on CPU.
 
     ExportQueries:
     - Allocated in managed memory
@@ -393,10 +392,9 @@ public:
          * is the sum of the primary and secondary evals and only needs to be done once.*/
         tstart = second();
 
-        /* We shall eventually unconditionally do this on the CPU and change the tree
-         * so that the particle table lives there.*/
+        /* Unconditionally do this on the CPU to avoid the particle table bouncing back and forth.*/
         if(postprocess) {
-            static_cast<DerivedType *>(this)->ev_postprocess(WorkSet, WorkSetSize, results, parts);
+            ev_postprocess(WorkSet, WorkSetSize, results, parts);
         }
         tend = second();
         timecomp3 += timediff(tstart, tend);
