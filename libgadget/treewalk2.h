@@ -340,8 +340,12 @@ public:
             /* Send the exported particle data */
             /* exports is allocated first, then imports*/
             CommBuffer exports;
+            exports.databuf = mymanagedmalloc("ExportQuery", char, exportlist.Nexport * sizeof(QueryType));
+            /* Transpose the export query list from being ordered by particle to being ordered by task for export and fill exportlist.Export_count*/
+            std::vector<int> export_bufpos = ev_transpose_exports(exportlist, reinterpret_cast<QueryType*>(exports.databuf));
+
             CommBuffer imports;
-            /* All processes sync via alltoall: transposes and fills the counts in the export list*/
+            /* All processes sync via alltoall: posts sends and recvs*/
             std::vector<int64_t> Import_count = ev_send_recv_export_import(&exportlist, &exports, &imports, comm);
             NExportTargets = 0;
             for(auto excount : exportlist.Export_count)
@@ -374,7 +378,7 @@ public:
             tstart = second();
             res_exports.wait();
             /* Here the results array is summed and so ev_primary needs to be finished*/
-            ev_reduce_export_result(results, &res_exports, &exportlist);
+            ev_reduce_export_result(results, &res_exports, &exportlist, export_bufpos);
             tend = second();
             timewait1 += timediff(tstart, tend);
             Nexportfull++;
@@ -593,45 +597,36 @@ public:
         } while(1);
     };
 
-protected:
-    /* Inverse of the export transpose, set by ev_transpose_exports and used and freed by ev_reduce_export_result:
-     * export_bufpos_host[k] is the position of export k (in ExportTable order) in the send buffer,
-     * and so of its result in the buffer of returned results.
-     * The GPU treewalk computes it on the device and copies it here.*/
-    std::vector<int> export_bufpos_host;
-
-    /* Fill exportlist->Export_count and transpose the export query list from being ordered by particle
+private:
+    /* Fill exportlist.Export_count and transpose the export query list from being ordered by particle
      * to being ordered by task for export.
      * Within each task the order of the export table is preserved: ev_reduce_export_result relies on this.
      * Export k goes to bufpos(k) = Exportoffset[task] + (number of earlier exports to the same task).
-     * The bufpos of each export is saved in export_bufpos_host for ev_reduce_export_result.
-     * The GPU treewalk overrides this to do the transpose on the device.*/
-    void ev_transpose_exports(ExportMemory2<QueryType> * const exportlist, QueryType * const export_queries)
+     * The bufpos of each export is saved in a vector and returned for use by ev_reduce_export_result.*/
+    std::vector<int> ev_transpose_exports(ExportMemory2<QueryType>& exportlist, QueryType * const export_queries)
     {
-        for(size_t k = 0; k < exportlist->Nexport; k++) {
+        for(size_t k = 0; k < exportlist.Nexport; k++) {
 #ifdef DEBUG
-            if(exportlist->ExportTable[k].Task < 0 || exportlist->ExportTable[k].Task >= (int64_t) exportlist->Export_count.size())
-                endrun(5, "export count at %lu of %lu is %d > NTask: %ld\n", k, exportlist->Nexport, exportlist->ExportTable[k].Task, exportlist->Export_count.size());
+            if(exportlist.ExportTable[k].Task < 0 || exportlist.ExportTable[k].Task >= (int64_t) exportlist.Export_count.size())
+                endrun(5, "export count at %lu of %lu is %d > NTask: %ld\n", k, exportlist.Nexport, exportlist.ExportTable[k].Task, exportlist.Export_count.size());
 #endif
-            exportlist->Export_count[exportlist->ExportTable[k].Task]++;
+            exportlist.Export_count[exportlist.ExportTable[k].Task]++;
         }
-        export_bufpos_host.resize(exportlist->Nexport);
-        if(exportlist->Nexport == 0)
-            return;
-        std::vector<int64_t> Exportoffset(exportlist->Export_count.size());
-        std::exclusive_scan(exportlist->Export_count.begin(), exportlist->Export_count.end(), Exportoffset.begin(), 0L);
+        std::vector<int> export_bufpos(exportlist.Nexport);
+        std::vector<int64_t> Exportoffset(exportlist.Export_count.size());
+        std::exclusive_scan(exportlist.Export_count.begin(), exportlist.Export_count.end(), Exportoffset.begin(), 0L);
         std::vector<int64_t> real_send_count(Exportoffset.size(), 0);
-        for(size_t k = 0; k < exportlist->Nexport; k++) {
-            const int task = exportlist->ExportTable[k].Task;
+        for(size_t k = 0; k < exportlist.Nexport; k++) {
+            const int task = exportlist.ExportTable[k].Task;
             const int64_t bufpos = real_send_count[task] + Exportoffset[task];
             real_send_count[task]++;
-            export_bufpos_host[k] = bufpos;
+            export_bufpos[k] = bufpos;
             /* Copy the query to the export buffer. Note the index of the queries list is the same as the index of the ExportTable */
-            export_queries[bufpos] = exportlist->ExportQueries[k];
+            export_queries[bufpos] = exportlist.ExportQueries[k];
         }
+        return export_bufpos;
     }
 
-private:
     /* Hook called once the queries have been built on the host.
      * Nothing to do on the CPU: the GPU treewalk overrides this to prefetch them to the device.*/
     void ev_prefetch_queries(QueryType * queries, const int64_t WorkSetSize)
@@ -800,17 +795,12 @@ private:
         return;
     }
 
-    /* Builds the list of exported particles and async sends the export queries. */
+    /* Syncs via alltoall. Posts sends and recvs async. Allocates the buffer for import queries and returns ImportCounts. */
     std::vector<int64_t> ev_send_recv_export_import(ExportMemory2<QueryType> * exportlist, CommBuffer * exports, CommBuffer * imports, MPI_Comm comm)
     {
         MPI_Datatype type;
         MPI_Type_contiguous(sizeof(QueryType), MPI_BYTE, &type);
         MPI_Type_commit(&type);
-
-        exports->databuf = mymanagedmalloc("ExportQuery", char, exportlist->Nexport * sizeof(QueryType));
-
-        /* Transpose the export query list from being ordered by particle to being ordered by task for export and fill exportlist->Export_count*/
-        ev_transpose_exports(exportlist, reinterpret_cast<QueryType*>(exports->databuf));
 
         std::vector<int64_t> Import_count(exportlist->Export_count.size());
 
@@ -847,16 +837,14 @@ private:
      * ExportTable is ordered by Index (ev_toptree writes the exports of work set entry k at the inclusive
      * scan exportcounts[k-1]), so the exports of one particle are a contiguous run. The first entry of each run sums
      * the whole run, serially and in export table order. This means there are no write races and
-     * the additions are done in the same order as a serial loop over the export table.
-     * Uses (and then frees) export_bufpos_host from ev_transpose_exports for the same export list.*/
-    void ev_reduce_export_result(ResultType * results, CommBuffer * exportbuf, const ExportMemory2<QueryType> * const exportlist)
+     * the additions are done in the same order as a serial loop over the export table.*/
+    void ev_reduce_export_result(ResultType * results, CommBuffer * exportbuf, const ExportMemory2<QueryType> * const exportlist, const std::vector<int>& export_bufpos)
     {
         const int64_t Nexport = exportlist->Nexport;
-        if((int64_t) export_bufpos_host.size() != Nexport)
-            endrun(8, "Export permutation has %lu entries, expected %ld\n", export_bufpos_host.size(), Nexport);
+        if((int64_t) export_bufpos.size() != Nexport)
+            endrun(8, "Export permutation has %lu entries, expected %ld\n", export_bufpos.size(), Nexport);
         const ResultType * const recvbuf = reinterpret_cast<const ResultType *>(exportbuf->databuf);
         const data_index * const ExportTable = exportlist->ExportTable;
-        const int * const bufpos = export_bufpos_host.data();
         #pragma omp parallel for schedule(static)
         for(int64_t k = 0; k < Nexport; k++) {
             /* Note this is the index into the WorkSet (and thus results and queries) and not the particle table*/
@@ -870,16 +858,15 @@ private:
 #endif
             ResultType res = results[place];
             for(int64_t kk = k; kk < Nexport && ExportTable[kk].Index == place; kk++) {
+                const int curbuf = export_bufpos[kk];
 #ifdef DEBUG
-                if(res.ID != recvbuf[bufpos[kk]].ID)
-                    endrun(8, "Error in communication target %d from buf %d: IDs mismatch %ld %ld\n", place, bufpos[kk], res.ID, recvbuf[bufpos[kk]].ID);
+                if(res.ID != recvbuf[curbuf].ID)
+                    endrun(8, "Error in communication target %d from buf %d: IDs mismatch %ld %ld\n", place, curbuf, res.ID, recvbuf[curbuf].ID);
 #endif
-                res += recvbuf[bufpos[kk]];
+                res += recvbuf[curbuf];
             }
             results[place] = res;
         }
-        /* Free the permutation: clear() would keep the capacity.*/
-        std::vector<int>().swap(export_bufpos_host);
     }
 
     /* Checks whether all tasks have finished iterating */
