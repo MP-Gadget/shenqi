@@ -810,7 +810,7 @@ private:
         exports->databuf = mymanagedmalloc("ExportQuery", char, exportlist->Nexport * sizeof(QueryType));
 
         /* Transpose the export query list from being ordered by particle to being ordered by task for export and fill exportlist->Export_count*/
-        static_cast<DerivedType *>(this)->ev_transpose_exports(exportlist, reinterpret_cast<QueryType*>(exports->databuf));
+        ev_transpose_exports(exportlist, reinterpret_cast<QueryType*>(exports->databuf));
 
         std::vector<int64_t> Import_count(exportlist->Export_count.size());
 

@@ -24,17 +24,8 @@
 #include <thrust/execution_policy.h>            // thrust::device
 #include <thrust/scan.h>            // thrust::inclusive_scan
 #include <thrust/find.h>            // thrust::find_if
-#include <thrust/device_vector.h>
-#include <thrust/gather.h>
 #include <thrust/iterator/counting_iterator.h>
-#include <thrust/scatter.h>
-#include <thrust/sequence.h>
-#include <thrust/sort.h>
-#include <thrust/transform.h>
 #include <algorithm>
-#include <numeric>
-#include <vector>
-#include <thrust/binary_search.h>   // thrust::upper_bound
 
 /* Allocate bytes of plain device memory for name. If the device is full, fall back to managed memory,
  * which the driver can page out to the host: slower, but the run continues. cudaFree frees either kind.*/
@@ -54,14 +45,6 @@ inline void * _mydevicemalloc(const char * const name, const size_t bytes)
 }
 
 #define  mydevicemalloc(name, type, nele) (type*) _mydevicemalloc(name, sizeof(type) * (nele))
-
-/* Extract the destination task from an entry in the export table.*/
-struct ExportTaskOf
-{
-    MYCUDAFN int operator()(const data_index& entry) const {
-        return entry.Task;
-    }
-};
 
 /* Each thread counts the number of exports needed for each particle.
  * counts are stored in the exportcounts argument.
@@ -180,7 +163,6 @@ class TreeWalkGPU: public TreeWalk<DerivedType, QueryType, ResultType, LocalTree
     using Base::tree;
     using Base::priv;
     using Base::output;
-    using Base::export_bufpos_host;
 
     /* The number of exports that fit in memory. The export, import and result buffers are on the device
      * (managed memory written by kernels, which migrates there),
@@ -223,45 +205,6 @@ class TreeWalkGPU: public TreeWalk<DerivedType, QueryType, ResultType, LocalTree
             endrun(1231246, "Not enough free device memory to export particles: free %lu of %lu bytes, reserve %lu, results %lu, %lu bytes per export\n",
                    freedev, totaldev, reserve, results_pending, perexport);
         return std::min(hostbunch, devbunch);
-    }
-
-    /* Transpose the export queries from export table order (by particle) to send order (by task),
-     * fill Export_count, and store in export_bufpos_host the send-buffer position of each export,
-     * for ev_reduce_export_result. Done on the device so the export queries are not migrated to the host.
-     * A stable sort of the export table indices by task gives the send order:
-     * the exports to task t are contiguous and stay in export table order, as in the CPU version.*/
-    void ev_transpose_exports(ExportMemory2<QueryType> * const exportlist, QueryType * const export_queries)
-    {
-        const int64_t Nexport = exportlist->Nexport;
-        if(Nexport == 0)
-            return;
-        /* Sort the export table indices (export_order) by destination task (export_tasks).*/
-        thrust::device_vector<int> export_tasks(Nexport);
-        thrust::transform(thrust::device, exportlist->ExportTable, exportlist->ExportTable + Nexport, export_tasks.begin(), ExportTaskOf());
-        thrust::device_vector<int> export_order(Nexport);
-        thrust::sequence(thrust::device, export_order.begin(), export_order.end());
-        thrust::stable_sort_by_key(thrust::device, export_tasks.begin(), export_tasks.end(), export_order.begin());
-
-        /* The exports to task t are [ends[t-1], ends[t]) in send order.*/
-        const int NTask = exportlist->Export_count.size();
-        thrust::device_vector<int64_t> dends(NTask);
-        thrust::upper_bound(thrust::device, export_tasks.begin(), export_tasks.end(),
-                            thrust::counting_iterator<int>(0), thrust::counting_iterator<int>(NTask), dends.begin());
-        std::vector<int64_t> ends(NTask);
-        thrust::copy(dends.begin(), dends.end(), ends.begin());
-        /* A task outside [0, NTask) would be silently miscounted. This is cheap, so always check.*/
-        const int firsttask = export_tasks.front();
-        if(firsttask < 0 || ends[NTask-1] != Nexport)
-            endrun(6, "Device export table has a task outside [0, %d): first %d, %ld valid of %ld\n", NTask, firsttask, ends[NTask-1], Nexport);
-        std::adjacent_difference(ends.begin(), ends.end(), exportlist->Export_count.begin());
-
-        /* Send slot j holds export order[j]. */
-        thrust::gather(thrust::device, export_order.begin(), export_order.end(), exportlist->ExportQueries, export_queries);
-        /* Invert the permutation, reusing export_tasks: export k is in send slot bufpos[k].*/
-        thrust::scatter(thrust::device, thrust::counting_iterator<int>(0), thrust::counting_iterator<int>(Nexport),
-                        export_order.begin(), export_tasks.begin());
-        export_bufpos_host.resize(Nexport);
-        thrust::copy(export_tasks.begin(), export_tasks.end(), export_bufpos_host.begin());
     }
 
     /* Build the queue by calling the haswork function on each particle in the active_set.
