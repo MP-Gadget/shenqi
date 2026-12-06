@@ -32,6 +32,7 @@
 #include <thrust/sort.h>
 #include <thrust/transform.h>
 #include <algorithm>
+#include <numeric>
 #include <vector>
 #include <thrust/binary_search.h>   // thrust::upper_bound
 
@@ -224,66 +225,41 @@ class TreeWalkGPU: public TreeWalk<DerivedType, QueryType, ResultType, LocalTree
         return std::min(hostbunch, devbunch);
     }
 
-    /* Transpose the export queries, from the order of the export table (ordered by particle)
-     * into export_queries, ordered by destination task and fill Export_count.
-     * Count the exports to each task on the device, and store them in exportlist->Export_count,
-     * so that the export table (written by the toptree kernel) is never read on the host.
-     * We sort the export table by task, which is also the first step of the transpose:
-     * the CPU transpose scatters, walking the export table in order and placing export k at
-     *     bufpos(k) = Exportoffset[task] + (number of earlier exports to the same task).
-     * Here we compute the inverse map, order[bufpos] = k, with a stable sort.
-     * - Sorting by task in increasing order puts the block for task t after all the exports to lower
-     *   tasks, so it starts at sum_{s<t} Export_count[s].
-     * - The sort is stable and order starts as the identity, so within each task the exports stay
-     *   in increasing k, as with the per-task counter of the CPU version.
-     * Because the tasks are then sorted, the exports to task t occupy [ends[t-1], ends[t]),
-     * where ends[t] is the index of the first entry > t, which a vectorised binary search finds.
-     * Only these NTask counts are copied to the host.
-     * It stores the inverse permutation in export_bufpos_host, for use by ev_reduce_export_result.*/
+    /* Transpose the export queries from export table order (by particle) to send order (by task),
+     * fill Export_count, and store in export_bufpos_host the send-buffer position of each export,
+     * for ev_reduce_export_result. Done on the device so the export queries are not migrated to the host.
+     * A stable sort of the export table indices by task gives the send order:
+     * the exports to task t are contiguous and stay in export table order, as in the CPU version.*/
     void ev_transpose_exports(ExportMemory2<QueryType> * const exportlist, QueryType * const export_queries)
     {
-        /* export_order[j] is the export table index of the j-th query to send, and export_tasks[j] its task.*/
-        /* Free any stale export buffer from an earlier round.*/
         const int64_t Nexport = exportlist->Nexport;
         if(Nexport == 0)
             return;
-
-        /* tasks[k] is the destination task of export k: the sort key.*/
+        /* Sort the export table indices (export_order) by destination task (export_tasks).*/
         thrust::device_vector<int> export_tasks(Nexport);
         thrust::transform(thrust::device, exportlist->ExportTable, exportlist->ExportTable + Nexport, export_tasks.begin(), ExportTaskOf());
-        /* order[k] is the export table index: the sort value. int is enough because data_index::Index is also int.*/
-        /* Start from the identity permutation, which is the order of the export table.*/
         thrust::device_vector<int> export_order(Nexport);
         thrust::sequence(thrust::device, export_order.begin(), export_order.end());
-        /* After this, tasks is in increasing order and order[j] is the index in the export table
-        * of the j-th query to send, ie, the CPU version would place export order[j] at bufpos j.*/
         thrust::stable_sort_by_key(thrust::device, export_tasks.begin(), export_tasks.end(), export_order.begin());
 
+        /* The exports to task t are [ends[t-1], ends[t]) in send order.*/
         const int NTask = exportlist->Export_count.size();
+        thrust::device_vector<int64_t> dends(NTask);
+        thrust::upper_bound(thrust::device, export_tasks.begin(), export_tasks.end(),
+                            thrust::counting_iterator<int>(0), thrust::counting_iterator<int>(NTask), dends.begin());
         std::vector<int64_t> ends(NTask);
-        {
-            thrust::device_vector<int64_t> dends(NTask);
-            thrust::upper_bound(thrust::device, export_tasks.begin(), export_tasks.end(),
-                                thrust::counting_iterator<int>(0), thrust::counting_iterator<int>(NTask), dends.begin());
-            thrust::copy(dends.begin(), dends.end(), ends.begin());
-        }
-        /* Tasks outside [0, NTask) would be silently miscounted: task numbers >= NTask sort after all valid tasks
-         * and are missed by ends, negative ones are counted with task 0. These are cheap to check, so always do it.*/
+        thrust::copy(dends.begin(), dends.end(), ends.begin());
+        /* A task outside [0, NTask) would be silently miscounted. This is cheap, so always check.*/
         const int firsttask = export_tasks.front();
-        if(firsttask < 0)
-            endrun(6, "Device export table has negative task %d\n", firsttask);
-        if(ends[NTask-1] != Nexport)
-            endrun(6, "Device export table has %ld entries with task >= NTask %d\n", Nexport - ends[NTask-1], NTask);
-        for(auto i = 0; i < exportlist->Export_count.size(); i++)
-            exportlist->Export_count[i] = ends[i] - (i > 0 ? ends[i-1] : 0);
-        /* export_queries[j] = ExportQueries[order[j]]: the queries are now grouped by task.*/
+        if(firsttask < 0 || ends[NTask-1] != Nexport)
+            endrun(6, "Device export table has a task outside [0, %d): first %d, %ld valid of %ld\n", NTask, firsttask, ends[NTask-1], Nexport);
+        std::adjacent_difference(ends.begin(), ends.end(), exportlist->Export_count.begin());
+
+        /* Send slot j holds export order[j]. */
         thrust::gather(thrust::device, export_order.begin(), export_order.end(), exportlist->ExportQueries, export_queries);
-        /* The sorted tasks are no longer needed, so reuse them for the inverse permutation:
-         * export_bufpos[k] is the position of export k in the send buffer, and so of its result in the
-         * buffer of returned results. This is the bufpos the CPU version computes with per-task counters.*/
+        /* Invert the permutation, reusing export_tasks: export k is in send slot bufpos[k].*/
         thrust::scatter(thrust::device, thrust::counting_iterator<int>(0), thrust::counting_iterator<int>(Nexport),
                         export_order.begin(), export_tasks.begin());
-        /* ev_reduce_export_result runs on the host, so copy the permutation there. The device copy is freed on return.*/
         export_bufpos_host.resize(Nexport);
         thrust::copy(export_tasks.begin(), export_tasks.end(), export_bufpos_host.begin());
     }
