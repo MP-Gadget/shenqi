@@ -602,27 +602,59 @@ private:
      * to being ordered by task for export.
      * Within each task the order of the export table is preserved: ev_reduce_export_result relies on this.
      * Export k goes to bufpos(k) = Exportoffset[task] + (number of earlier exports to the same task).
-     * The bufpos of each export is saved in a vector and returned for use by ev_reduce_export_result.*/
+     * The bufpos of each export is saved in a vector and returned for use by ev_reduce_export_result.
+     *
+     * Parallel version: each thread takes one contiguous chunk of the export table, in thread order.
+     * Each thread counts its exports to each task, then a scan over (task, thread) gives each thread
+     * the first slot of its block within each task's block, and each thread scatters its chunk from there.
+     * Earlier threads hold earlier exports, so bufpos is exactly that of a serial loop, for any thread count.*/
     std::vector<int> ev_transpose_exports(ExportMemory2<QueryType>& exportlist, QueryType * const export_queries)
     {
-        for(size_t k = 0; k < exportlist.Nexport; k++) {
+        const int64_t Nexport = exportlist.Nexport;
+        const int64_t NTask = exportlist.Export_count.size();
+        std::vector<int> export_bufpos(Nexport);
+        /* thread_start[t * NTask + task]: first, the number of exports from thread t's chunk to task.
+         * After the scan, the bufpos of the first of them.*/
+        std::vector<int64_t> thread_start(omp_get_max_threads() * NTask);
+        #pragma omp parallel
+        {
+            const int tid = omp_get_thread_num();
+            const int nthreads = omp_get_num_threads();
+            const int64_t kstart = Nexport * tid / nthreads;
+            const int64_t kend = Nexport * (tid + 1) / nthreads;
+            /* Count in a thread-local array: the rows of thread_start of different threads may share cache lines.*/
+            std::vector<int64_t> mycount(NTask, 0);
+            for(int64_t k = kstart; k < kend; k++) {
 #ifdef DEBUG
-            if(exportlist.ExportTable[k].Task < 0 || exportlist.ExportTable[k].Task >= (int64_t) exportlist.Export_count.size())
-                endrun(5, "export count at %lu of %lu is %d > NTask: %ld\n", k, exportlist.Nexport, exportlist.ExportTable[k].Task, exportlist.Export_count.size());
+                if(exportlist.ExportTable[k].Task < 0 || exportlist.ExportTable[k].Task >= NTask)
+                    endrun(5, "export count at %ld of %ld is %d > NTask: %ld\n", k, Nexport, exportlist.ExportTable[k].Task, NTask);
 #endif
-            exportlist.Export_count[exportlist.ExportTable[k].Task]++;
-        }
-        std::vector<int> export_bufpos(exportlist.Nexport);
-        std::vector<int64_t> Exportoffset(exportlist.Export_count.size());
-        std::exclusive_scan(exportlist.Export_count.begin(), exportlist.Export_count.end(), Exportoffset.begin(), 0L);
-        std::vector<int64_t> real_send_count(Exportoffset.size(), 0);
-        for(size_t k = 0; k < exportlist.Nexport; k++) {
-            const int task = exportlist.ExportTable[k].Task;
-            const int64_t bufpos = real_send_count[task] + Exportoffset[task];
-            real_send_count[task]++;
-            export_bufpos[k] = bufpos;
-            /* Copy the query to the export buffer. Note the index of the queries list is the same as the index of the ExportTable */
-            export_queries[bufpos] = exportlist.ExportQueries[k];
+                mycount[exportlist.ExportTable[k].Task]++;
+            }
+            std::copy(mycount.begin(), mycount.end(), thread_start.begin() + tid * NTask);
+            #pragma omp barrier
+            /* Exclusive scan in (task, thread) order, which is the send order. This also fills Export_count.*/
+            #pragma omp single
+            {
+                int64_t offset = 0;
+                for(int64_t task = 0; task < NTask; task++) {
+                    const int64_t taskstart = offset;
+                    for(int t = 0; t < nthreads; t++) {
+                        const int64_t count = thread_start[t * NTask + task];
+                        thread_start[t * NTask + task] = offset;
+                        offset += count;
+                    }
+                    exportlist.Export_count[task] = offset - taskstart;
+                }
+            }
+            /* Implicit barrier at the end of single.*/
+            std::copy(thread_start.begin() + tid * NTask, thread_start.begin() + (tid + 1) * NTask, mycount.begin());
+            for(int64_t k = kstart; k < kend; k++) {
+                const int64_t bufpos = mycount[exportlist.ExportTable[k].Task]++;
+                export_bufpos[k] = bufpos;
+                /* Copy the query to the export buffer. Note the index of the queries list is the same as the index of the ExportTable */
+                export_queries[bufpos] = exportlist.ExportQueries[k];
+            }
         }
         return export_bufpos;
     }
