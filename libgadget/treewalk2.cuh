@@ -20,11 +20,31 @@
 #include "treewalk2.h"
 
 #include <cuda_runtime.h>           // For CUDA runtime API functions.
-#include <device_launch_parameters.h>  // To support device-related parameters.
 #include <thrust/copy.h>                        // thrust::copy_if
 #include <thrust/execution_policy.h>            // thrust::device
-#include <thrust/scan.h>            // thrust::exclusive_scan
+#include <thrust/scan.h>            // thrust::inclusive_scan
 #include <thrust/find.h>            // thrust::find_if
+#include <thrust/iterator/counting_iterator.h>
+#include <algorithm>
+
+/* Allocate bytes of plain device memory for name. If the device is full, fall back to managed memory,
+ * which the driver can page out to the host: slower, but the run continues. cudaFree frees either kind.*/
+inline void * _mydevicemalloc(const char * const name, const size_t bytes)
+{
+    void * ptr = NULL;
+    cudaError_t err = cudaMalloc(&ptr, bytes);
+    if(err == cudaErrorMemoryAllocation) {
+        /* Clear the error so later error checks do not report it.*/
+        cudaGetLastError();
+        message(1, "Device memory full when allocating %lu bytes for %s: using managed memory instead\n", bytes, name);
+        err = cudaMallocManaged(&ptr, bytes, cudaMemAttachGlobal);
+    }
+    if(err != cudaSuccess)
+        endrun(5, "Failed to allocate %lu bytes of device memory for %s: %s\n", bytes, name, cudaGetErrorString(err));
+    return ptr;
+}
+
+#define  mydevicemalloc(name, type, nele) (type*) _mydevicemalloc(name, sizeof(type) * (nele))
 
 /* Each thread counts the number of exports needed for each particle.
  * counts are stored in the exportcounts argument.
@@ -143,7 +163,49 @@ class TreeWalkGPU: public TreeWalk<DerivedType, QueryType, ResultType, LocalTree
     using Base::tree;
     using Base::priv;
     using Base::output;
-    using Base::compute_bunchsize;
+
+    /* The number of exports that fit in memory. The export, import and result buffers are on the device
+     * (managed memory written by kernels, which migrates there),
+     * so they must fit in device memory as well as in the host memory used by the base class calculation.
+     * Free device memory is read from CUDA, which (unlike mymalloc) sees every allocation on the device,
+     * including those of other ranks sharing it.
+     * NResultsPending is the number of entries of the Results array whose pages are not yet on the device,
+     * but will be written there during this round by the primary treewalk (so in the first round only).
+     * The default of zero lets the CPU ev_toptree call this with no arguments.*/
+    size_t compute_bunchsize(const int64_t NResultsPending = 0)
+    {
+        const size_t hostbunch = Base::compute_bunchsize();
+        /* No synchronisation is needed for the prefetch of Queries to be counted as used:
+         * it was queued on the default stream before the count_toptree_exports kernel,
+         * and ev_count_exports ends with a thrust::device algorithm, which synchronises.*/
+        size_t freedev = 0, totaldev = 0;
+        cudaError_t status = cudaMemGetInfo(&freedev, &totaldev);
+        if(status != cudaSuccess) {
+            message(1, "Could not read free device memory (%s): sizing the export buffer from host memory\n", cudaGetErrorString(status));
+            cudaGetLastError();
+            return hostbunch;
+        }
+        const size_t q = sizeof(QueryType), r = sizeof(ResultType);
+        /* Per export, alive for the whole round: the export table (managed, written on the device),
+         * the export queries and the send buffer.*/
+        const size_t perexport_base = sizeof(data_index) + 2 * q;
+        /* Peak after the transpose: the import queries and results, with the same allowance for imbalance
+         * as the host calculation. The returned results (ExportResult) are not counted:
+         * they are received by MPI and summed on the host, so need not be on the device.*/
+        const size_t perexport_comm = ceil(Base::ImportBufferBoost * (q + r));
+        const size_t perexport = perexport_base + perexport_comm;
+        /* Leave slack for CUB scratch space and fragmentation.*/
+        const size_t reserve = std::max<size_t>(totaldev / 20, 512L * 1024 * 1024);
+        /* Results is not prefetched, so its pages are created on the device by the primary treewalk kernel
+         * after this is called, and are not yet counted in freedev.*/
+        const size_t results_pending = NResultsPending * r;
+        const size_t usable = freedev > reserve + results_pending ? (freedev - reserve - results_pending)  : 0;
+        const size_t devbunch = usable / perexport;
+        if(devbunch < 10)
+            endrun(1231246, "Not enough free device memory to export particles: free %lu of %lu bytes, reserve %lu, results %lu, %lu bytes per export\n",
+                   freedev, totaldev, reserve, results_pending, perexport);
+        return std::min(hostbunch, devbunch);
+    }
 
     /* Build the queue by calling the haswork function on each particle in the active_set.
      * Arguments:
@@ -182,11 +244,8 @@ class TreeWalkGPU: public TreeWalk<DerivedType, QueryType, ResultType, LocalTree
 
     int * ev_count_exports(QueryType * queries, const int64_t WorkSetSize)
     {
-        int * exportcounts;
         /* Allocate at least 1 element so cudaFree is always valid. */
-        cudaError_t err = cudaMalloc(&exportcounts, sizeof(int) * std::max(WorkSetSize, (int64_t)1));
-        if(err != cudaSuccess)
-            endrun(5, "Failed to allocate device memory for export counts: %s\n", cudaGetErrorString(err));
+        int * exportcounts = mydevicemalloc("ExportCounts", int, std::max(WorkSetSize, (int64_t)1));
         if(WorkSetSize == 0)
             return exportcounts;
 
@@ -212,6 +271,52 @@ class TreeWalkGPU: public TreeWalk<DerivedType, QueryType, ResultType, LocalTree
         cudaFree(exportcounts);
     }
 
+    /* Ask the driver to move the managed allocation [ptr, ptr+bytes) to this rank's device in bulk.
+     * - For pages already on the host (the queries, built there) this migrates them in one go,
+     *   instead of page by page as the first kernel faults on them.
+     * - For pages not yet touched (Results) this creates them directly in device memory,
+     *   so the first kernel write does not fault.
+     * If prefer_device is set, the device is also made the preferred location, so the pages stay there
+     * (a later host read migrates them back on x86, or reads them over NVLink-C2C on Grace Hopper).
+     * The prefetch is asynchronous: it is queued on the default stream, so the kernels
+     * launched afterwards on that stream run once it has finished.
+     * This is only a hint, so a failure is reported but is not fatal.*/
+    static void ev_prefetch_to_device(void * ptr, const size_t bytes, const char * const name, const bool prefer_device)
+    {
+        if(bytes == 0)
+            return;
+        int device = 0;
+        cudaError_t status = cudaGetDevice(&device);
+        if(status == cudaSuccess) {
+#if CUDART_VERSION >= 13000
+            /* CUDA 13 removed the legacy signatures which took a device id.*/
+            struct cudaMemLocation location;
+            location.type = cudaMemLocationTypeDevice;
+            location.id = device;
+            if(prefer_device)
+                status = cudaMemAdvise(ptr, bytes, cudaMemAdviseSetPreferredLocation, location);
+            if(status == cudaSuccess)
+                status = cudaMemPrefetchAsync(ptr, bytes, location, 0, 0);
+#else
+            if(prefer_device)
+                status = cudaMemAdvise(ptr, bytes, cudaMemAdviseSetPreferredLocation, device);
+            if(status == cudaSuccess)
+                status = cudaMemPrefetchAsync(ptr, bytes, device, 0);
+#endif
+        }
+        if(status != cudaSuccess) {
+            message(1, "Could not prefetch %lu bytes of %s to the device: %s\n", bytes, name, cudaGetErrorString(status));
+            /* Clear the error, so it is not reported by a later, unrelated, error check.*/
+            cudaGetLastError();
+        }
+    }
+
+    /* The queries are built on the host in managed memory: migrate them to the device in bulk.*/
+    void ev_prefetch_queries(QueryType * queries, const int64_t WorkSetSize)
+    {
+        ev_prefetch_to_device(queries, WorkSetSize * sizeof(QueryType), "Queries", false);
+    }
+
     int64_t ev_toptree(const int64_t WorkSetStart, const int64_t WorkSetSize, int * exportcounts, ExportMemory2<QueryType> * const exportlist, QueryType * queries)
     {
         const int threadsPerBlock = 256;
@@ -231,7 +336,8 @@ class TreeWalkGPU: public TreeWalk<DerivedType, QueryType, ResultType, LocalTree
         /* Here we check whether our export buffer will fill up.
          * If the export buffer filled up, find the first place where it did.
          * First element where the exportcount is larger than the bunch size */
-        int BunchSize = compute_bunchsize() + exportoffset;
+        /* The primary treewalk, which writes the Results array on the device, runs only in the first round.*/
+        int BunchSize = compute_bunchsize(WorkSetStart == 0 ? WorkSetSize : 0) + exportoffset;
         Greater_than_BunchSize gtrbunch{BunchSize};
 
         bool BufferFull = false;
