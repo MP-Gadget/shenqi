@@ -301,7 +301,7 @@ class WindVDispOutput {
     postprocess(const int place, WindVDispResult& result, particle_data * const parts, const WindVDispPriv * priv)
     {
         const int pi = parts[place].PI;
-        double evaldmradius[NWINDHSML];
+        double evaldmradius[NWINDHSML] = {0};
         for(int j = 0; j < result.maxcmpte; j++){
             evaldmradius[j] = vdispeffdmradius(j, Left[pi], Right[pi], DMRadius[pi], priv->BoxSize);
         }
