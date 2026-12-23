@@ -7,6 +7,11 @@
 #include <stdarg.h>
 #include <omp.h>
 #include <algorithm>
+#include <filesystem>
+#include <system_error>
+#ifdef __linux__
+#include <sys/vfs.h>
+#endif
 
 #include <bigfile-mpi.h>
 
@@ -60,6 +65,13 @@ set_petaio_params(ParameterSet * ps)
     IO.MaxIORanks = param_get_int(ps, "NumWriters");
     if(IO.MaxIORanks <= 0)
         MPI_Comm_size(MPI_COMM_WORLD, &IO.MaxIORanks);
+    /* Concurrent writes from multiple processes to NFS are slow and can corrupt files,
+     * so use a single writer if the output directory is on NFS.*/
+    const std::string OutputDir = param_get_string(ps, "OutputDir");
+    if(petaio_output_is_nfs(OutputDir)) {
+        message(0, "OutputDir %s is on an NFS filesystem: setting NumWriters = 1 (was %d).\n", OutputDir.c_str(), IO.MaxIORanks);
+        IO.MaxIORanks = 1;
+    }
 
     IO.OutputPotential = param_get_int(ps, "OutputPotential");
     IO.OutputTimebins = param_get_int(ps, "OutputTimebins");
@@ -76,6 +88,56 @@ int GetUsePeculiarVelocity(void)
 
 static void petaio_write_header(BigFile * bf, const double atime, const int64_t * NTotal, const Cosmology * CP, const struct header_data * data);
 static void petaio_read_header_internal(BigFile * bf, Cosmology * CP, struct header_data * data);
+
+/* Magic number for NFS from linux/magic.h. Defined here to avoid depending on kernel headers.*/
+#define PETAIO_NFS_SUPER_MAGIC 0x6969
+
+/* Returns 1 if path is on an NFS filesystem, 0 otherwise (or if this cannot be determined).
+ * If path does not exist yet (eg, the OutputDir has not been created), its parent
+ * directory is checked instead (the current directory for a bare name like "out").
+ * Only implemented on Linux.*/
+static int
+petaio_is_nfs(const std::string& path)
+{
+#ifdef __linux__
+    namespace fs = std::filesystem;
+    /* Use the error_code overloads so a path we cannot inspect (eg, no permission) is
+     * treated as not NFS rather than throwing.*/
+    std::error_code ec;
+    fs::path target(path);
+    if(!fs::exists(target, ec)) {
+        if(ec)
+            return 0;
+        /* Path does not exist: try its parent directory.
+         * "a/b/" has an empty filename: drop it so the parent is "a", not "a/b".*/
+        if(!target.has_filename())
+            target = target.parent_path();
+        target = target.parent_path();
+        /* Parent of "out" is the current directory.*/
+        if(target.empty())
+            target = ".";
+    }
+    struct statfs st;
+    if(statfs(target.c_str(), &st) == 0)
+        return st.f_type == PETAIO_NFS_SUPER_MAGIC;
+    return 0;
+#else
+    return 0;
+#endif
+}
+
+/* Collective: rank 0 checks whether OutputDir is on NFS and broadcasts the result.*/
+int
+petaio_output_is_nfs(const std::string& OutputDir)
+{
+    int ThisTask;
+    MPI_Comm_rank(MPI_COMM_WORLD, &ThisTask);
+    int isnfs = 0;
+    if(ThisTask == 0 && !OutputDir.empty())
+        isnfs = petaio_is_nfs(OutputDir);
+    MPI_Bcast(&isnfs, 1, MPI_INT, 0, MPI_COMM_WORLD);
+    return isnfs;
+}
 
 /* Build a list of the first particle of each type on the current processor.
  * This assumes that all particles are sorted!*/

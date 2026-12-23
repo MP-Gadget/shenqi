@@ -154,6 +154,27 @@ BOOST_AUTO_TEST_CASE(test_get_omega_nu)
     BOOST_TEST(get_omega_nu(&omnu, 0.5) == total, tt::tolerance(1e-6));
 }
 
+BOOST_AUTO_TEST_CASE(test_get_omega_nu_massive)
+{
+    /*Massless species count in get_omega_nu but not in get_omega_nu_massive*/
+    _omega_nu omnu;
+    double MNu[3] = {0, 0, 0.05};
+    init_omega_nu(&omnu, MNu, 0.01, 0.7,T_CMB0);
+    double atimes[3] = {0.01, 0.1, 1};
+    for(int i = 0; i < 3; i++) {
+        const double a = atimes[i];
+        const double massive = omega_nu_single(&omnu, a, 2);
+        BOOST_TEST(get_omega_nu_massive(&omnu, a) == massive, tt::tolerance(1e-6));
+        BOOST_TEST(get_omega_nu(&omnu, a) == massive + 2*omega_nu_single(&omnu, a, 0), tt::tolerance(1e-6));
+    }
+    /*Without particle neutrinos the nopart version is the same*/
+    BOOST_TEST(get_omega_nu_massive_nopart(&omnu, 0.5) == get_omega_nu_massive(&omnu, 0.5), tt::tolerance(1e-12));
+    /*With every species massive the two agree, including degenerate species*/
+    double MNu2[3] = {0.1, 0.1, 0.1};
+    init_omega_nu(&omnu, MNu2, 0.01, 0.7,T_CMB0);
+    BOOST_TEST(get_omega_nu_massive(&omnu, 0.5) == get_omega_nu(&omnu, 0.5), tt::tolerance(1e-12));
+}
+
 BOOST_AUTO_TEST_CASE(test_get_omegag)
 {
     /*Check that we get the right answer from get_omegag*/

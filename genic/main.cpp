@@ -11,6 +11,7 @@
 #include <libgadget/walltime.h>
 #include <libgadget/physconst.h>
 #include <libgadget/petapm.h>
+#include <libgadget/petaio.h>
 #include <libgadget/utils.h>
 #include <libgadget/partmanager.h>
 #include <libgadget/utils/unitsystem.h>
@@ -45,6 +46,13 @@ int main(int argc, char **argv)
 
   init_endrun(ShowBacktrace);
 
+  /* Concurrent writes from multiple processes to NFS are slow and can corrupt files,
+   * so use a single writer if the output directory is on NFS.*/
+  if(petaio_output_is_nfs(All2.OutputDir)) {
+      message(0, "OutputDir %s is on an NFS filesystem: setting NumWriters = 1 (was %d).\n", All2.OutputDir.c_str(), All2.NumWriters);
+      All2.NumWriters = 1;
+  }
+
   struct ClockTable Clocks;
   walltime_init(&Clocks);
 
@@ -65,7 +73,7 @@ int main(int argc, char **argv)
 
   double shift_nu = 0;
   if(!All2.ProduceGas && All2.NGridNu > 0) {
-      double OmegaNu = get_omega_nu(&CP.ONu, 1);
+      double OmegaNu = get_omega_nu_massive(&CP.ONu, 1);
       shift_nu = -0.5 * (CP.Omega0 - OmegaNu) / CP.Omega0 * meanspacing;
       shift_dm = 0.5 * OmegaNu / CP.Omega0 * meanspacing;
   }
@@ -165,7 +173,7 @@ int main(int argc, char **argv)
     /*Add a thermal velocity to WDM particles*/
     if(All2.WDM_therm_mass > 0){
         int64_t i;
-        double v_th = WDM_V0(All2.TimeIC, All2.WDM_therm_mass, CP.Omega0 - CP.OmegaBaryon - get_omega_nu(&CP.ONu, 1), CP.HubbleParam, All2.units.UnitVelocity_in_cm_per_s);
+        double v_th = WDM_V0(All2.TimeIC, All2.WDM_therm_mass, CP.Omega0 - CP.OmegaBaryon - get_omega_nu_massive(&CP.ONu, 1), CP.HubbleParam, All2.units.UnitVelocity_in_cm_per_s);
         if(!All2.UsePeculiarVelocity)
            v_th /= sqrt(All2.TimeIC);
         struct thermalvel WDM;
